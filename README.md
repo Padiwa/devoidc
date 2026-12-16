@@ -30,7 +30,7 @@ Il se présente sous deux formes : un **binaire** sans dépendance ni fichier de
 ## Ce que ce n'est pas
 
 - **Pas un fournisseur d'identité de production.** devoidc n'authentifie personne : n'importe qui peut se connecter sous n'importe quelle adresse. **Ne l'exposez jamais** sur un réseau accessible à d'autres personnes, ni devant une application qui contient de vraies données.
-- **Pas un fournisseur conforme et complet.** Pas d'enregistrement de clients (le `client_id` et le secret ne sont pas vérifiés), pas de contrôle des `redirect_uri`, pas de consentement, pas de `refresh_token`, pas de flux implicite ni `client_credentials`, pas de session côté fournisseur.
+- **Pas un fournisseur conforme et complet.** Pas d'enregistrement de clients (tout `client_id` est accepté et le secret n'est pas vérifié), pas de contrôle des `redirect_uri`, pas de consentement, pas de `refresh_token`, pas de flux implicite ni `client_credentials`, pas de session côté fournisseur.
 - **Pas persistant.** Codes, jetons et clé de signature vivent en mémoire. La clé change à chaque démarrage : les jetons émis avant un redémarrage ne sont plus valides (l'application télécharge à nouveau le JWKS en voyant un `kid` inconnu).
 - **Pas un outil de test de conformité OIDC.** Pour éprouver une implémentation contre la norme, utilisez la [suite de certification OpenID](https://openid.net/certification/).
 
@@ -52,7 +52,7 @@ go run github.com/Padiwa/devoidc/cmd/devoidc@latest
 | Option | Défaut | Rôle |
 |---|---|---|
 | `-addr` | `localhost:3010` | adresse d'écoute |
-| `-issuer` | `http://<addr>` | URL de l'émetteur (`iss`), à changer derrière un proxy ou dans Docker |
+| `-issuer` | déduit de chaque requête | URL de l'émetteur (`iss`), à fixer derrière un proxy HTTPS |
 | `-auto-login` | | connecte cette adresse sans afficher la page de connexion |
 | `-token-ttl` | `1h` | durée de vie des jetons d'identité et d'accès |
 
@@ -60,10 +60,12 @@ go run github.com/Padiwa/devoidc/cmd/devoidc@latest
 
 ```bash
 docker build -t devoidc .
-docker run --rm -p 3010:3010 devoidc -addr :3010 -issuer http://localhost:3010
+docker run --rm -p 127.0.0.1:3010:3010 devoidc
 ```
 
-`-issuer` doit être l'URL **vue par l'application**, et le navigateur doit pouvoir la joindre pour la page de connexion.
+Le port n'est publié que sur la machine locale. L'émetteur est l'URL **utilisée par l'application** pour joindre devoidc ; le navigateur doit pouvoir joindre la même URL pour la page de connexion. `-issuer` permet de la fixer.
+
+Le `client_id` et le `redirect_uri` envoyés à `/token` doivent être ceux de la demande d'autorisation, sinon l'échange échoue avec `invalid_grant`.
 
 ### Configurer l'application
 
@@ -129,10 +131,14 @@ func TestLogin(t *testing.T) {
 | `POST` | `/token` | échange le code contre les jetons |
 | `GET`, `POST` | `/userinfo` | claims de l'identité du jeton d'accès |
 | `GET` | `/jwks` | clé publique de signature |
-| `GET` | `/logout` | renvoie vers `post_logout_redirect_uri` |
+| `GET`, `POST` | `/logout` | renvoie vers `post_logout_redirect_uri` |
 
 ## Développement
 
 ```bash
 go test -race ./...
 ```
+
+## Licence
+
+[MIT](LICENSE)

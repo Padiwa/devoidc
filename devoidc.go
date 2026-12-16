@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"html/template"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -142,12 +143,28 @@ func New(opts Options) *Provider {
 	p.mux.HandleFunc("POST /userinfo", p.userinfo)
 	p.mux.HandleFunc("GET /jwks", p.jwks)
 	p.mux.HandleFunc("GET /logout", p.logout)
+	p.mux.HandleFunc("POST /logout", p.logout)
 
 	return p
 }
 
 // ServeHTTP implements http.Handler.
 func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/.well-known/openid-configuration", "/token", "/userinfo", "/jwks":
+		// Browser applications (public clients) call these from any origin.
+		// /authorize and /logout are navigations and need no CORS.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST")
+			// "*" would not cover Authorization.
+			if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
+				w.Header().Set("Access-Control-Allow-Headers", headers)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	p.mux.ServeHTTP(w, r)
 }
 
@@ -225,6 +242,10 @@ func (p *Provider) authorizeForm(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if q.Get("client_id") == "" {
+		http.Error(w, "missing client_id", http.StatusBadRequest)
+		return
+	}
 
 	if p.opts.AutoLogin != nil {
 		p.issueCode(w, r, q, *p.opts.AutoLogin)
@@ -273,6 +294,11 @@ func (p *Provider) issueCode(w http.ResponseWriter, r *http.Request, params url.
 		return
 	}
 
+	if params.Get("client_id") == "" {
+		http.Error(w, "missing client_id", http.StatusBadRequest)
+		return
+	}
+
 	method := params.Get("code_challenge_method")
 	if params.Get("code_challenge") != "" && method == "" {
 		method = "plain"
@@ -284,6 +310,7 @@ func (p *Provider) issueCode(w http.ResponseWriter, r *http.Request, params url.
 
 	code := randomString()
 	p.mu.Lock()
+	p.purgeExpired()
 	p.codes[code] = grant{
 		identity:      id,
 		clientID:      params.Get("client_id"),
@@ -326,7 +353,11 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant")
 		return
 	}
-	if uri := r.PostForm.Get("redirect_uri"); uri != "" && uri != g.redirectURI {
+	if r.PostForm.Get("redirect_uri") != g.redirectURI {
+		oauthError(w, http.StatusBadRequest, "invalid_grant")
+		return
+	}
+	if !sameClient(r, g.clientID) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant")
 		return
 	}
@@ -335,17 +366,10 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientID := g.clientID
-	if user, _, ok := r.BasicAuth(); ok && user != "" {
-		clientID = user
-	} else if id := r.PostForm.Get("client_id"); id != "" {
-		clientID = id
-	}
-
 	now := time.Now()
 	claims := g.identity.Claims()
 	claims["iss"] = g.issuer
-	claims["aud"] = clientID
+	claims["aud"] = g.clientID
 	claims["iat"] = now.Unix()
 	claims["auth_time"] = now.Unix()
 	claims["exp"] = now.Add(p.opts.TokenTTL).Unix()
@@ -361,6 +385,7 @@ func (p *Provider) token(w http.ResponseWriter, r *http.Request) {
 
 	access := randomString()
 	p.mu.Lock()
+	p.purgeExpired()
 	p.tokens[access] = accessToken{identity: g.identity, expires: now.Add(p.opts.TokenTTL)}
 	p.mu.Unlock()
 
@@ -404,8 +429,12 @@ func (p *Provider) jwks(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (p *Provider) logout(w http.ResponseWriter, r *http.Request) {
-	if target, err := redirectTarget(r.URL.Query().Get("post_logout_redirect_uri")); err == nil {
-		if state := r.URL.Query().Get("state"); state != "" {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if target, err := redirectTarget(r.Form.Get("post_logout_redirect_uri")); err == nil {
+		if state := r.Form.Get("state"); state != "" {
 			q := target.Query()
 			q.Set("state", state)
 			target.RawQuery = q.Encode()
@@ -415,6 +444,28 @@ func (p *Provider) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("signed out\n"))
+}
+
+// purgeExpired drops expired codes and access tokens. p.mu must be held.
+func (p *Provider) purgeExpired() {
+	now := time.Now()
+	maps.DeleteFunc(p.codes, func(_ string, g grant) bool { return now.After(g.expires) })
+	maps.DeleteFunc(p.tokens, func(_ string, t accessToken) bool { return now.After(t.expires) })
+}
+
+// sameClient reports whether the token request comes from clientID. The secret
+// is not checked.
+func sameClient(r *http.Request, clientID string) bool {
+	user, _, ok := r.BasicAuth()
+	if !ok || user == "" {
+		return r.PostForm.Get("client_id") == clientID
+	}
+	if user == clientID {
+		return true // some clients skip the encoding below
+	}
+	// RFC 6749, section 2.3.1: the client id is form-encoded in Basic auth.
+	decoded, err := url.QueryUnescape(user)
+	return err == nil && decoded == clientID
 }
 
 func verifyPKCE(g grant, verifier string) bool {

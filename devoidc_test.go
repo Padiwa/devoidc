@@ -197,7 +197,7 @@ func TestLoginFormFlow(t *testing.T) {
 	}
 
 	// The code is single use.
-	status, _ = exchange(t, d, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier}})
+	status, _ = exchange(t, d, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {redirectURI}, "code_verifier": {verifier}})
 	if status != http.StatusBadRequest {
 		t.Fatalf("replayed code: %d", status)
 	}
@@ -237,7 +237,7 @@ func TestAutoLogin(t *testing.T) {
 	resp.Body.Close()
 	code := codeFrom(t, resp, "s")
 
-	status, tr := exchange(t, d, url.Values{"grant_type": {"authorization_code"}, "code": {code}})
+	status, tr := exchange(t, d, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {redirectURI}})
 	if status != http.StatusOK {
 		t.Fatalf("token: %d %q", status, tr.Error)
 	}
@@ -321,11 +321,146 @@ func TestTokenTTL(t *testing.T) {
 	defer srv.Close()
 	d := discover(t, srv.URL)
 
-	resp, _ := noRedirect.Get(d.Authz + "?" + url.Values{"redirect_uri": {redirectURI}}.Encode())
+	resp, _ := noRedirect.Get(d.Authz + "?" + url.Values{"client_id": {clientID}, "redirect_uri": {redirectURI}}.Encode())
 	resp.Body.Close()
-	_, tr := exchange(t, d, url.Values{"grant_type": {"authorization_code"}, "code": {codeFrom(t, resp, "")}})
+	_, tr := exchange(t, d, url.Values{"grant_type": {"authorization_code"}, "code": {codeFrom(t, resp, "")}, "redirect_uri": {redirectURI}})
 	exp, _ := verify(t, d, tr.IDToken).GetExpirationTime()
 	if left := time.Until(exp.Time); left > time.Minute || left < 50*time.Second {
 		t.Fatalf("token expires in %s, want about 1m", left)
+	}
+}
+
+func TestTokenRequestMustMatchAuthorization(t *testing.T) {
+	srv := httptest.NewServer(devoidc.New(devoidc.Options{AutoLogin: &devoidc.Identity{Email: "a@b.test"}}))
+	defer srv.Close()
+	d := discover(t, srv.URL)
+
+	const urlID = "http://app.test/id"
+	for _, tc := range []struct {
+		name, authorized, basic, posted, redirect string
+		want                                      int
+	}{
+		{"encoded basic", urlID, url.QueryEscape(urlID), "", redirectURI, http.StatusOK},
+		{"raw basic", "a+b", "a+b", "", redirectURI, http.StatusOK},
+		{"public client", clientID, "", clientID, redirectURI, http.StatusOK},
+		{"other basic client", clientID, "other", "", redirectURI, http.StatusBadRequest},
+		{"other public client", clientID, "", "other", redirectURI, http.StatusBadRequest},
+		{"no client", clientID, "", "", redirectURI, http.StatusBadRequest},
+		{"no redirect_uri", clientID, clientID, "", "", http.StatusBadRequest},
+		{"other redirect_uri", clientID, clientID, "", "http://other.test/", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := noRedirect.Get(d.Authz + "?" + url.Values{"client_id": {tc.authorized}, "redirect_uri": {redirectURI}}.Encode())
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+
+			form := url.Values{"grant_type": {"authorization_code"}, "code": {codeFrom(t, resp, "")}}
+			if tc.posted != "" {
+				form.Set("client_id", tc.posted)
+			}
+			if tc.redirect != "" {
+				form.Set("redirect_uri", tc.redirect)
+			}
+			req, _ := http.NewRequest(http.MethodPost, d.Token, strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if tc.basic != "" {
+				req.SetBasicAuth(tc.basic, "any-secret")
+			}
+			resp, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var tr tokenResponse
+			if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status = %d %q, want %d", resp.StatusCode, tr.Error, tc.want)
+			}
+			if tc.want != http.StatusOK {
+				if tr.Error != "invalid_grant" {
+					t.Fatalf("error = %q, want invalid_grant", tr.Error)
+				}
+				return
+			}
+			claims := jwt.MapClaims{}
+			if _, _, err := jwt.NewParser().ParseUnverified(tr.IDToken, claims); err != nil {
+				t.Fatal(err)
+			}
+			if claims["aud"] != tc.authorized {
+				t.Fatalf("aud = %v, want %q", claims["aud"], tc.authorized)
+			}
+		})
+	}
+}
+
+func TestMissingClientID(t *testing.T) {
+	srv := httptest.NewServer(devoidc.New(devoidc.Options{}))
+	defer srv.Close()
+
+	resp, err := noRedirect.Get(srv.URL + "/authorize?" + url.Values{"redirect_uri": {redirectURI}}.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("GET: %d", resp.StatusCode)
+	}
+	resp, err = noRedirect.PostForm(srv.URL+"/authorize", url.Values{"redirect_uri": {redirectURI}, "email": {"a@b.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("POST: %d", resp.StatusCode)
+	}
+}
+
+func TestCORS(t *testing.T) {
+	srv := httptest.NewServer(devoidc.New(devoidc.Options{}))
+	defer srv.Close()
+	d := discover(t, srv.URL)
+
+	for _, u := range []string{srv.URL + "/.well-known/openid-configuration", d.Token, d.UserInfo, d.JWKS} {
+		req, _ := http.NewRequest(http.MethodOptions, u, nil)
+		req.Header.Set("Origin", "http://spa.test")
+		req.Header.Set("Access-Control-Request-Method", "POST")
+		req.Header.Set("Access-Control-Request-Headers", "authorization")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Access-Control-Allow-Origin") != "*" ||
+			resp.Header.Get("Access-Control-Allow-Headers") != "authorization" {
+			t.Errorf("preflight %s: %d %v", u, resp.StatusCode, resp.Header)
+		}
+	}
+
+	// Errors must be readable by the application too.
+	resp, err := http.Get(d.UserInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("userinfo: %d %v", resp.StatusCode, resp.Header)
+	}
+}
+
+func TestLogoutPost(t *testing.T) {
+	srv := httptest.NewServer(devoidc.New(devoidc.Options{}))
+	defer srv.Close()
+
+	resp, err := noRedirect.PostForm(srv.URL+"/logout", url.Values{"post_logout_redirect_uri": {"http://app.test/bye"}, "state": {"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "http://app.test/bye?state=x" {
+		t.Fatalf("logout: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }

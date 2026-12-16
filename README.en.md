@@ -30,7 +30,7 @@ It comes in two forms: a **binary** with no dependency and no configuration file
 ## What it is not
 
 - **Not a production identity provider.** devoidc authenticates nobody: anyone can sign in under any address. **Never expose it** on a network other people can reach, nor in front of an application holding real data.
-- **Not a complete, compliant provider.** No client registration (`client_id` and secret are not checked), no `redirect_uri` allowlist, no consent, no `refresh_token`, no implicit or `client_credentials` flow, no provider-side session.
+- **Not a complete, compliant provider.** No client registration (any `client_id` is accepted and the secret is not checked), no `redirect_uri` allowlist, no consent, no `refresh_token`, no implicit or `client_credentials` flow, no provider-side session.
 - **Not persistent.** Codes, tokens and the signing key live in memory. The key changes at each start: tokens issued before a restart are no longer valid (the application downloads the JWKS again when it sees an unknown `kid`).
 - **Not an OIDC conformance tool.** To test an implementation against the specification, use the [OpenID certification suite](https://openid.net/certification/).
 
@@ -52,7 +52,7 @@ go run github.com/Padiwa/devoidc/cmd/devoidc@latest
 | Flag | Default | Purpose |
 |---|---|---|
 | `-addr` | `localhost:3010` | listen address |
-| `-issuer` | `http://<addr>` | issuer URL (`iss`), to change behind a proxy or in Docker |
+| `-issuer` | derived from each request | issuer URL (`iss`), to set behind an HTTPS proxy |
 | `-auto-login` | | signs this address in without showing the login page |
 | `-token-ttl` | `1h` | lifetime of ID and access tokens |
 
@@ -60,10 +60,12 @@ go run github.com/Padiwa/devoidc/cmd/devoidc@latest
 
 ```bash
 docker build -t devoidc .
-docker run --rm -p 3010:3010 devoidc -addr :3010 -issuer http://localhost:3010
+docker run --rm -p 127.0.0.1:3010:3010 devoidc
 ```
 
-`-issuer` must be the URL **as seen by the application**, and the browser must reach it for the login page.
+The port is published on the local machine only. The issuer is the URL **the application uses** to reach devoidc; the browser must reach that same URL for the login page. `-issuer` sets it explicitly.
+
+The `client_id` and `redirect_uri` sent to `/token` must be those of the authorization request, otherwise the exchange fails with `invalid_grant`.
 
 ### Configuring the application
 
@@ -129,10 +131,14 @@ func TestLogin(t *testing.T) {
 | `POST` | `/token` | exchanges the code for tokens |
 | `GET`, `POST` | `/userinfo` | claims of the access token's identity |
 | `GET` | `/jwks` | public signing key |
-| `GET` | `/logout` | redirects to `post_logout_redirect_uri` |
+| `GET`, `POST` | `/logout` | redirects to `post_logout_redirect_uri` |
 
 ## Development
 
 ```bash
 go test -race ./...
 ```
+
+## License
+
+[MIT](LICENSE)

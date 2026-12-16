@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimum version declared in go.mod, and the latest release.
+        go: ["1.24", "stable"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Check formatting
+        run: |
+          gofmt -d .
+          test -z "$(gofmt -l .)"
+      - name: Check go.mod
+        run: go mod tidy -diff
+      - run: go vet ./...
+      - run: go test -race -cover ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t devoidc .
+      - name: Check the default command
+        run: |
+          docker run -d --name devoidc -p 127.0.0.1:3010:3010 devoidc
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors \
+            http://localhost:3010/.well-known/openid-configuration |
+            jq -e '.issuer == "http://localhost:3010"'
+      - name: Show container logs
+        if: failure()
+        run: docker logs devoidc
